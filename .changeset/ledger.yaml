@@ -6,3 +6,7 @@ secret-momo-github-actions@1.1.0:
   dir: ""
   intents:
     - small-moons-move
+secret-momo-github-actions@1.1.1:
+  dir: ""
+  intents:
+    - feishu-notify-runtime
