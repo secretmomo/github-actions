@@ -2,3 +2,7 @@ secret-momo-github-actions@1.0.0:
   dir: ""
   intents:
     - initial-release
+secret-momo-github-actions@1.1.0:
+  dir: ""
+  intents:
+    - small-moons-move
