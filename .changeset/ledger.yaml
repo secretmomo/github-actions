@@ -1,0 +1,4 @@
+secret-momo-github-actions@1.0.0:
+  dir: ""
+  intents:
+    - initial-release
