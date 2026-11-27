@@ -1,0 +1,11 @@
+{
+  "name": "feishu-ci-failure-action",
+  "private": true,
+  "type": "module",
+  "description": "A GitHub Action that sends CI check failure notifications to Feishu.",
+  "license": "MIT",
+  "scripts": {
+    "test": "node --test",
+    "check": "node --check src/index.mjs && node --test"
+  }
+}

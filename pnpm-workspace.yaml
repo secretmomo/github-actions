@@ -1,0 +1,9 @@
+packages:
+  - actions/*
+
+engineStrict: true
+pmOnFail: error
+saveExact: true
+
+versioning:
+  includePrivatePackages: true
