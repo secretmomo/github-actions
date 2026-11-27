@@ -1,0 +1,11 @@
+{
+  "name": "feishu-release-notify",
+  "private": true,
+  "type": "module",
+  "description": "A GitHub Action that notifies Feishu after a successful npm release.",
+  "license": "MIT",
+  "scripts": {
+    "test": "node --test",
+    "check": "node --check src/index.mjs && node --test"
+  }
+}

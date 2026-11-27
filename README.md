@@ -5,6 +5,7 @@
 | Action | 用途 |
 | --- | --- |
 | [feishu-ci-failure-action](actions/feishu-ci-failure-action/) | 指定的 CI 检查步骤失败时，向飞书发送脱敏日志和运行链接 |
+| [feishu-release-notify](actions/feishu-release-notify/) | npm 发包成功后，向飞书发送包名、版本和对应的 npm 链接 |
 
 ```yaml
 uses: secretmomo/github-actions/actions/feishu-ci-failure-action@v1

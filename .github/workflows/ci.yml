@@ -107,6 +107,16 @@ jobs:
         run: |
           test "$SKIP_STATUS" = skipped
           test "$SEND_STATUS" = sent
+      - name: 准备发布通知测试清单
+        run: |
+          printf '%s\n' '{"packages":[{"name":"@example/smoke","version":"1.0.0"}]}' > "$RUNNER_TEMP/release manifest.json"
+      - name: 验证飞书发布通知接线
+        uses: ./actions/feishu-release-notify
+        env:
+          NODE_OPTIONS: '--import="${{ github.workspace }}/.github/scripts/mock-feishu-release.mjs"'
+        with:
+          webhook: https://release.invalid/hook
+          manifest-path: ${{ runner.temp }}/release manifest.json
       - name: 通知飞书 CI 失败
         if: ${{ failure() && steps.check.outcome == 'failure' }}
         uses: ./actions/feishu-ci-failure-action

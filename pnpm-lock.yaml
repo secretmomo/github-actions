@@ -186,3 +186,5 @@ importers:
   .: {}
 
   actions/feishu-ci-failure-action: {}
+
+  actions/feishu-release-notify: {}

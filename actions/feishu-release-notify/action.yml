@@ -1,0 +1,27 @@
+name: Feishu Release Notify
+description: Send a Feishu card with package names and versions after a successful npm release.
+author: secret-momo
+branding:
+  icon: package
+  color: blue
+inputs:
+  webhook:
+    description: Feishu custom bot HTTPS webhook URL. Pass this from a GitHub Actions secret.
+    required: true
+  manifest-path:
+    description: Path to the UTF-8 JSON release manifest, absolute or relative to the caller's workspace.
+    required: true
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-node@v7
+      with:
+        node-version-file: ${{ github.action_path }}/../../.node-version
+        package-manager-cache: false
+    - name: Send Feishu release notification
+      shell: bash
+      working-directory: ${{ github.workspace }}
+      env:
+        INPUT_WEBHOOK: ${{ inputs.webhook }}
+        INPUT_MANIFEST_PATH: ${{ inputs.manifest-path }}
+      run: node "$GITHUB_ACTION_PATH/src/index.mjs"
