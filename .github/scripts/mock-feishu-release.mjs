@@ -1,10 +1,10 @@
-// CI-only preload: assert the composite action's request without using the network.
+// CI-only preload: assert the action's request without using the network.
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 
 globalThis.fetch = async (url, init) => {
-  const nodeVersion = readFileSync(new URL('../../.node-version', import.meta.url), 'utf8').trim();
-  assert.equal(process.versions.node, nodeVersion);
+  assert.match(process.versions.node, /^24\./);
   assert.equal(url, 'https://release.invalid/hook');
   assert.equal(init.method, 'POST');
   assert.equal(init.redirect, 'error');
@@ -15,5 +15,6 @@ globalThis.fetch = async (url, init) => {
     tag: 'markdown',
     content: '[@example/smoke](https://www.npmjs.com/package/@example/smoke/v/1.0.0)  <text_tag color="blue">v1.0.0</text_tag>',
   }]);
+  writeFileSync(join(process.env.RUNNER_TEMP, 'feishu-release-smoke.sent'), '');
   return Response.json({ code: 0 });
 };

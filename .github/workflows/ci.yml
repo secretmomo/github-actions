@@ -107,16 +107,28 @@ jobs:
         run: |
           test "$SKIP_STATUS" = skipped
           test "$SEND_STATUS" = sent
+      - name: 为通知测试设置调用方 Node.js
+        id: smoke_node
+        uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+          package-manager-cache: false
       - name: 准备发布通知测试清单
         run: |
-          printf '%s\n' '{"packages":[{"name":"@example/smoke","version":"1.0.0"}]}' > "$RUNNER_TEMP/release manifest.json"
+          printf '%s\n' '{"packages":[{"name":"@example/smoke","version":"1.0.0"}]}' > 'release manifest.json'
       - name: 验证飞书发布通知接线
         uses: ./actions/feishu-release-notify
         env:
           NODE_OPTIONS: '--import="${{ github.workspace }}/.github/scripts/mock-feishu-release.mjs"'
         with:
           webhook: https://release.invalid/hook
-          manifest-path: ${{ runner.temp }}/release manifest.json
+          manifest-path: release manifest.json
+      - name: 验证通知已发送且调用方 Node.js 版本未变
+        env:
+          EXPECTED_NODE_VERSION: ${{ steps.smoke_node.outputs.node-version }}
+        run: |
+          test -f "$RUNNER_TEMP/feishu-release-smoke.sent"
+          test "$(node --version)" = "$EXPECTED_NODE_VERSION"
       - name: 通知飞书 CI 失败
         if: ${{ failure() && steps.check.outcome == 'failure' }}
         uses: ./actions/feishu-ci-failure-action

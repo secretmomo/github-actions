@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 
 const packageName = /^(?:@[\w.~!()*'-]+\/)?[\w.~!()*'-]+$/;
 const packageVersion = /^\d+\.\d+\.\d+(?:-[a-z\d.-]+)?(?:\+[a-z\d.-]+)?$/i;
@@ -72,7 +73,8 @@ function readManifest(path) {
   assert(path?.trim(), '请通过 manifest-path 指定发布清单');
   let contents;
   try {
-    contents = readFileSync(path, 'utf8');
+    const workspace = process.env.GITHUB_WORKSPACE || process.cwd();
+    contents = readFileSync(resolve(workspace, path), 'utf8');
   } catch {
     throw new Error('无法读取 manifest-path 指定的发布清单');
   }
@@ -85,7 +87,7 @@ function readManifest(path) {
 
 if (import.meta.main) {
   try {
-    await notifyRelease(readManifest(process.env.INPUT_MANIFEST_PATH), { webhook: process.env.INPUT_WEBHOOK });
+    await notifyRelease(readManifest(process.env['INPUT_MANIFEST-PATH']), { webhook: process.env.INPUT_WEBHOOK });
     console.log('飞书发布通知发送成功');
   } catch (error) {
     console.error(error.message);

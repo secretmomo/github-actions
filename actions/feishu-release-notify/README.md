@@ -16,7 +16,7 @@ npm 发包成功后，向飞书群发送一张「NPM 包发布成功」卡片。
     manifest-path: release-artifacts/manifest.json
 ```
 
-Action 会准备所需的 Node.js 版本。调用步骤只需能读取清单文件，可以放在独立的 `notify` job 中。通知配置缺失、清单无效或飞书发送失败时，该步骤会失败。独立的通知 job 可以单独重跑。手动重跑可能重复发送卡片。
+Action 使用 GitHub Actions Runner 自带的 Node.js 24，调用 job 中的其他步骤继续使用项目配置的 Node.js。调用步骤只需能读取清单文件，可以放在独立的 `notify` job 中。通知配置缺失、清单无效或飞书发送失败时，该步骤会失败。独立的通知 job 可以单独重跑。手动重跑可能重复发送卡片。
 
 ## 发布清单
 
