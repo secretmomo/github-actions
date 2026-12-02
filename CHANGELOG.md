@@ -1,5 +1,11 @@
 # secret-momo-github-actions
 
+## 1.1.2
+
+### Patch Changes
+
+- 修复飞书 CI 日志脱敏与通知接线，限制发布清单和卡片大小，并校验发布流程
+
 ## 1.1.1
 
 ### Patch Changes

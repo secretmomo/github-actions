@@ -10,3 +10,7 @@ secret-momo-github-actions@1.1.1:
   dir: ""
   intents:
     - feishu-notify-runtime
+secret-momo-github-actions@1.1.2:
+  dir: ""
+  intents:
+    - breezy-bees-throw
