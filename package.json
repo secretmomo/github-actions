@@ -21,7 +21,7 @@
     }
   },
   "scripts": {
-    "test": "pnpm -r run test",
-    "check": "node scripts/release.mjs check && pnpm -r run check"
+    "test": "node --test scripts/release.test.mjs && pnpm -r run test",
+    "check": "node scripts/release.mjs check && node --test scripts/release.test.mjs && pnpm -r run check"
   }
 }

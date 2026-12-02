@@ -1,10 +1,10 @@
 // CI-only preload: validate the full request locally; never send network traffic.
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
 
 globalThis.fetch = async (url, init) => {
-  const nodeVersion = readFileSync(new URL('../../.node-version', import.meta.url), 'utf8').trim();
-  assert.equal(process.versions.node, nodeVersion);
+  if (process.env.SMOKE_ACTION_NODE_MAJOR) {
+    assert.equal(process.versions.node.split('.')[0], process.env.SMOKE_ACTION_NODE_MAJOR);
+  }
   assert.equal(url, 'https://ci.invalid/hook');
   assert.equal(init.method, 'POST');
   assert.equal(init.redirect, 'error');
@@ -14,7 +14,8 @@ globalThis.fetch = async (url, init) => {
   const details = payload.card.body.elements[0].content;
   assert.ok(details.includes('smoke-check'));
   const reason = payload.card.body.elements[1].content;
-  assert.ok(reason.includes('smoke failure: [已隐藏]'));
+  assert.ok(reason.includes('smoke failure: [已隐藏] / [已隐藏]'));
   assert.ok(!init.body.includes('private-smoke-token'));
+  assert.ok(!init.body.includes('private-explicit-token'));
   return { ok: true, json: async () => ({ code: 0 }) };
 };

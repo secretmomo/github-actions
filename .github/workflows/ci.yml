@@ -46,7 +46,7 @@ jobs:
 
   check:
     needs: prepare
-    if: ${{ !cancelled() && (needs.prepare.result == 'success' || needs.prepare.result == 'skipped') }}
+    if: ${{ !cancelled() }}
     timeout-minutes: 10
     strategy:
       fail-fast: false
@@ -55,16 +55,17 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
+        id: checkout
         with:
-          ref: ${{ needs.prepare.outputs.base || github.sha }}
+          ref: ${{ (needs.prepare.result == 'success' && needs.prepare.outputs.base) || github.sha }}
           persist-credentials: false
       - uses: actions/download-artifact@v7
-        if: needs.prepare.outputs.version != ''
+        if: needs.prepare.result == 'success' && needs.prepare.outputs.version != ''
         with:
           name: release-${{ needs.prepare.outputs.tree }}
           path: ${{ runner.temp }}
       - name: 应用待发布版本
-        if: needs.prepare.outputs.version != ''
+        if: needs.prepare.result == 'success' && needs.prepare.outputs.version != ''
         env:
           RELEASE_TREE: ${{ needs.prepare.outputs.tree }}
         run: |
@@ -79,40 +80,57 @@ jobs:
       - id: check
         shell: bash
         run: pnpm check 2>&1 | tee "$RUNNER_TEMP/ci-check.log"
-      - name: 验证缺少 webhook 时跳过
-        id: smoke_skip
-        uses: ./actions/feishu-ci-failure-action
-        with:
-          outcome: ${{ steps.check.outcome }}
-      - name: 准备接线测试日志
-        run: |
-          printf '%s\n' 'smoke failure: private-smoke-token' > "$RUNNER_TEMP/smoke.log"
-          printf '%s\n' 'TOKEN=private-smoke-token' > "$RUNNER_TEMP/smoke.env"
-      - name: 验证飞书通知接线
-        id: smoke_send
-        uses: ./actions/feishu-ci-failure-action
-        env:
-          NODE_OPTIONS: '--import="${{ github.workspace }}/.github/scripts/mock-feishu.mjs"'
-        with:
-          webhook: https://ci.invalid/hook
-          outcome: failure
-          steps: invalid
-          check-step: smoke-check
-          log-file: ${{ runner.temp }}/smoke.log
-          redact-env-file: ${{ runner.temp }}/smoke.env
-      - name: 断言接线测试结果
-        env:
-          SKIP_STATUS: ${{ steps.smoke_skip.outputs.status }}
-          SEND_STATUS: ${{ steps.smoke_send.outputs.status }}
-        run: |
-          test "$SKIP_STATUS" = skipped
-          test "$SEND_STATUS" = sent
       - name: 为通知测试设置调用方 Node.js
         id: smoke_node
         uses: actions/setup-node@v7
         with:
           node-version: '22'
           package-manager-cache: false
+      - name: 验证缺少 webhook 时跳过
+        id: smoke_skip
+        uses: ./actions/feishu-ci-failure-action
+        with:
+          outcome: ${{ steps.check.outcome }}
+      - name: 验证检查成功时跳过
+        id: smoke_success
+        uses: ./actions/feishu-ci-failure-action
+        with:
+          webhook: https://ci.invalid/hook
+          outcome: success
+      - name: 验证无效 webhook 只告警
+        id: smoke_warning
+        uses: ./actions/feishu-ci-failure-action
+        with:
+          webhook: http://ci.invalid/hook
+          outcome: failure
+      - name: 准备接线测试日志
+        run: |
+          printf '%s\n' 'smoke failure: private-smoke-token / private-explicit-token' > "$RUNNER_TEMP/smoke.log"
+          printf '%s\n' 'TOKEN=private-smoke-token' > "$RUNNER_TEMP/smoke.env"
+      - name: 验证飞书通知接线
+        id: smoke_send
+        uses: ./actions/feishu-ci-failure-action
+        env:
+          NODE_OPTIONS: '--import="${{ github.workspace }}/.github/scripts/mock-feishu.mjs"'
+          SMOKE_ACTION_NODE_MAJOR: '24'
+        with:
+          webhook: https://ci.invalid/hook
+          steps: '{"smoke-check":{"outcome":"failure"}}'
+          check-step: smoke-check
+          log-file: ${{ runner.temp }}/smoke.log
+          redact-env-file: ${{ runner.temp }}/smoke.env
+          redact-values: private-explicit-token
+      - name: 断言接线测试结果
+        env:
+          SKIP_STATUS: ${{ steps.smoke_skip.outputs.status }}
+          SUCCESS_STATUS: ${{ steps.smoke_success.outputs.status }}
+          WARNING_STATUS: ${{ steps.smoke_warning.outputs.status }}
+          SEND_STATUS: ${{ steps.smoke_send.outputs.status }}
+        run: |
+          test "$SKIP_STATUS" = skipped
+          test "$SUCCESS_STATUS" = skipped
+          test "$WARNING_STATUS" = warning
+          test "$SEND_STATUS" = sent
       - name: 准备发布通知测试清单
         run: |
           printf '%s\n' '{"packages":[{"name":"@example/smoke","version":"1.0.0"}]}' > 'release manifest.json'
@@ -129,17 +147,42 @@ jobs:
         run: |
           test -f "$RUNNER_TEMP/feishu-release-smoke.sent"
           test "$(node --version)" = "$EXPECTED_NODE_VERSION"
+      - name: 恢复飞书通知所需的代码
+        id: checkout_retry
+        if: ${{ failure() && steps.checkout.outcome == 'failure' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request' }}
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
       - name: 通知飞书 CI 失败
-        if: ${{ failure() && steps.check.outcome == 'failure' }}
+        if: ${{ failure() && github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && (steps.checkout.outcome == 'success' || steps.checkout_retry.outcome == 'success') }}
         uses: ./actions/feishu-ci-failure-action
         with:
           webhook: ${{ secrets.FEISHU_CI_FAILURE_WEBHOOK }}
-          outcome: ${{ steps.check.outcome }}
-          log-file: ${{ runner.temp }}/ci-check.log
+          outcome: failure
+          check-step: ${{ steps.checkout.outcome == 'failure' && 'checkout' || steps.check.outcome == 'failure' && 'check' || 'CI setup / smoke' }}
+          log-file: ${{ steps.check.outcome == 'failure' && format('{0}/ci-check.log', runner.temp) || '' }}
+
+  notify_prepare:
+    needs: prepare
+    if: ${{ !cancelled() && needs.prepare.result == 'failure' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: 通知飞书发布准备失败
+        uses: ./actions/feishu-ci-failure-action
+        with:
+          webhook: ${{ secrets.FEISHU_CI_FAILURE_WEBHOOK }}
+          outcome: failure
+          check-step: prepare
 
   publish:
     needs: [prepare, check]
-    if: github.ref == 'refs/heads/main' && needs.prepare.outputs.version != ''
+    if: github.ref == 'refs/heads/main' && needs.prepare.result == 'success' && needs.prepare.outputs.version != ''
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:

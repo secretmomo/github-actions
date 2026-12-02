@@ -8,7 +8,7 @@
 
 1. 在飞书群添加自定义机器人，将 webhook 保存为调用仓库的 Actions Secret：`FEISHU_CI_FAILURE_WEBHOOK`。
 2. 为检查步骤设置 `id: check`，用 `tee` 保存日志。
-3. 在同一个 Job 的末尾添加通知步骤。
+3. 在同一个 Job 中，在检查步骤之后添加通知步骤。
 
 ```yaml
 name: CI
@@ -49,7 +49,7 @@ jobs:
 
 明确设置 `shell: bash` 会启用 GitHub Actions 的 `pipefail`，确保检查命令的失败不会被 `tee` 的成功退出码覆盖。使用其他执行方式时，也需要保留原始命令的退出码。
 
-示例中的 Node.js 和 pnpm 安装供调用仓库的业务检查使用，`pnpm/action-setup` 默认读取调用仓库的 `packageManager`。通知步骤可单独接入，无需调用项目的 checkout。填写 webhook 时，通知步骤会设置 Node.js `26.13.1` 并将其加入当前 Job 的 `PATH`。未填写 webhook 时，在安装 Node.js 之前就会返回 `skipped`。
+示例中的 Node.js 和 pnpm 安装供调用仓库的业务检查使用，`pnpm/action-setup` 默认读取调用仓库的 `packageManager`。通知步骤使用 Runner 自带的 Node.js 24，调用 Job 的其他步骤继续使用项目配置的 Node.js。通知步骤可单独接入。未填写 webhook 时返回 `skipped`。
 
 ## 输入
 
@@ -111,7 +111,7 @@ webhook、`redact-values` 和符合阈值的文件值会从通知内容中移除
 
 初始读取普通日志文件末尾至多 64 KiB，并读取前一个字节判断是否恰好从完整行首开始，识别 LF、CR 和 CRLF 换行；若没有可安全展示的完整非空行，则向前扩大窗口，直到找到完整行、覆盖整个文件或达到 1 MiB 上限。扩大时只读取新增部分，包含边界上下文字节的累计读取不超过 1 MiB。预算内只有空白时明确提示停止回溯，不继续搜索预算外更早的错误；真正的超长单行则提示安全省略。FIFO 等非普通文件会快速跳过读取。
 
-大文件会丢弃首个不完整行。读取到的前文仍用于判断敏感值是否跨越展示边界，包括被换行或其他控制字符分隔的普通值。需要更多前文时，在 1 MiB 预算内向前读取，上限处仍无法确认的候选后缀会被遮盖。配置值本身含 CR 或 LF 时，展示边界只用 LF。字面匹配、控制字符分隔的匹配和边界后缀先合并范围再遮盖，线性扫描也会找到同一值的重叠匹配。占位符与配置值冲突时会换用其他符号。
+大文件会丢弃首个不完整行。读取到的前文仍用于判断敏感值是否跨越展示边界，包括被换行或其他控制字符分隔的普通值。需要更多前文时，在 1 MiB 预算内向前读取，上限处仍无法确认的候选后缀会被遮盖。配置值本身含 CR 或 LF 时，展示边界只用 LF。如果这导致预算内找不到可展示的完整行，卡片会说明原因。字面匹配、控制字符分隔的匹配和边界后缀先合并范围再遮盖，线性扫描也会找到同一值的重叠匹配。占位符与配置值冲突时会换用其他符号。
 
 判断窗口是否有可展示内容时会忽略终端序列和控制字符，因此纯控制字符尾部会继续按预算扩窗。日志脱敏后最多展示末尾 25 行、2800 个 UTF-16 代码单元，并保护 UTF-8 边界及 UTF-16 代理对。CRLF 和 CR 统一为 LF。日志里的反引号会使用更长的代码围栏包裹。
 
@@ -122,12 +122,12 @@ webhook、`redact-values` 和符合阈值的文件值会从通知内容中移除
 ## 通知行为
 
 - 每次调用至多发送一条消息，多个 Job / Matrix 分项分别通知。
-- 卡片包含仓库、工作流、Job ID、Runner 操作系统 / 架构、失败步骤 ID、分支 / 引用、提交、触发者、运行次数，以及查看运行的按钮。同一 OS / 架构下不同 Matrix 维度仍需进入运行详情查看。
+- 卡片包含仓库、工作流、Job ID、Runner 操作系统 / 架构、失败步骤 ID、分支 / 引用、提交、触发者和运行次数。运行链接命中脱敏规则时会省略查看运行按钮。同一 OS / 架构下不同 Matrix 维度仍需进入运行详情查看。
 - 使用步骤的 `outcome` 判断是否失败。对于 `continue-on-error: true` 的检查，`failure()` 可能为 false；若也需要通知，可使用 `if: ${{ !cancelled() && steps.check.outcome == 'failure' }}`。
 - Fork PR 无法取得 Secret 时自动跳过，不需要提高工作流权限。
 - 支持飞书 `/open-apis/bot/v2/hook/` 自定义机器人，以数字型 `code: 0` 判定成功；不承诺兼容旧版响应或代理改写的响应格式。机器人需要使用 HTTPS webhook；不支持签名校验。关键词或 IP 白名单设置仍需与实际发送内容及 Runner 网络匹配。为避免外发内容被转交到其他地址，不跟随 webhook 重定向。
 - `log-file` 和 `redact-env-file` 可以读取指定的绝对路径及符号链接目标，`webhook` 决定发送目的地。这些输入必须来自维护者控制的可信 workflow 配置，不要直接透传不可信的 `inputs.*`、`github.event.*` 等值；此 Action 不提供文件系统隔离。不要允许不可信代码改写用于保护日志的配置文件；未列入文件或不满足阈值的凭据需要通过 `redact-values` 补充。
-- 支持 Linux 和 macOS Runner。自托管 Runner 需支持 `actions/setup-node@v7`。
+- 支持 Linux 和 macOS Runner。自托管 Runner 需为 2.327.1 或以上版本，并支持 Node.js 24 Action。
 - 仓库访问权限由 GitHub 决定，调用方需要有权引用此 Action；配置 Secret 并不会授予 Action 仓库的访问权限。
 
 ## 开发与发布
@@ -138,6 +138,6 @@ webhook、`redact-values` 和符合阈值的文件值会从通知内容中移除
 pnpm --filter feishu-ci-failure-action check
 ```
 
-`action.yml` 配置 Node.js 后直接执行 `src/index.mjs`。测试与源码放在同一目录，通过本地模拟验证卡片、步骤过滤、脱敏、日志降级和发送失败行为。Ubuntu 和 macOS 的 CI 另外用模拟 webhook 验证 Composite Action 的输入和 `status` 输出。
+`action.yml` 通过 Runner 执行 `src/index.mjs`。测试与源码放在同一目录，通过本地模拟验证卡片、步骤过滤、脱敏、日志降级和发送失败行为。Ubuntu 和 macOS 的 CI 另外用模拟 webhook 验证 Action 输入、`status` 输出和调用 Job 的 Node.js 版本。
 
 版本号、标签和发布说明由仓库统一管理。参见[自动发布](../../README.md#自动发布)。

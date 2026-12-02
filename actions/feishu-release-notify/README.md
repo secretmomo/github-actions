@@ -20,7 +20,7 @@ Action 使用 GitHub Actions Runner 自带的 Node.js 24，调用 job 中的其�
 
 ## 发布清单
 
-`manifest-path` 支持绝对路径，也支持相对调用方工作区的路径。文件使用 UTF-8 JSON，`packages` 至少包含一项，每项提供实际发布的 npm `name` 和 `version`。可以保留发包工具写入的其他字段。
+`manifest-path` 支持绝对路径，也支持相对调用方工作区的路径。清单必须是大小不超过 1 MiB 的普通 UTF-8 JSON 文件。`packages` 至少包含一项，每项提供实际发布的 npm `name` 和 `version`。可以保留发包工具写入的其他字段。卡片按顺序展示最多 20 个包，且整条请求体最多 16 KiB。省略明细时，卡片和 Action 日志都会显示省略数量。
 
 ```json
 {

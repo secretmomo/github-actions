@@ -8,11 +8,14 @@ const FALLBACK_REASON = '未提供可用的检查日志，请查看 CI 运行详
 const LOG_WINDOW_BYTES = 64 * 1024;
 const LOG_WINDOW_MAX_BYTES = 1024 * 1024;
 const ENV_FILE_MAX_BYTES = 1024 * 1024;
-const CONTROLS = /[\u0000-\u001f\u007f-\u009f]/g;
+const CONTROL_CHAR = /[\u0000-\u001f\u007f-\u009f]/;
+const CONTROLS = new RegExp(CONTROL_CHAR.source, 'g');
+const OSC = /(?:\u001b\]|\u009d)[^\u001b\u0007\u009c\u009d]*(?:\u0007|\u001b\\|\u009c)/g;
 const DEFAULT_MASK = '[已隐藏]';
 
 class DiagnosticError extends Error {}
 
+/** The encoding argument is retained for existing readers. Files are decoded as UTF-8. */
 export async function readEnvFile(path, _encoding = 'utf8', openFile = open) {
   const file = await openFile(path, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
   try {
@@ -33,7 +36,19 @@ export async function readEnvFile(path, _encoding = 'utf8', openFile = open) {
   }
 }
 
-export async function readLogWindow(path, _encoding = 'utf8', openFile = open, allowCR = true, secrets = []) {
+function nextLineStart(bytes, allowCR) {
+  const lf = bytes.indexOf(10);
+  const cr = allowCR ? bytes.indexOf(13) : -1;
+  if (cr >= 0 && (lf < 0 || cr < lf)) return cr + (bytes[cr + 1] === 10 ? 2 : 1);
+  return lf < 0 ? -1 : lf + 1;
+}
+
+/** The encoding argument is retained for existing readers. Files are decoded as UTF-8. */
+export function readLogWindow(path, _encoding = 'utf8', openFile = open, allowCR = true, secrets = []) {
+  return readWindow(path, openFile, allowCR, prepareSecrets(secrets));
+}
+
+async function readWindow(path, openFile, allowCR, redaction) {
   // Opening first avoids a stat/open race. O_NONBLOCK prevents a FIFO without
   // a writer from hanging before fstat can reject it; Windows may omit the flag.
   const file = await openFile(path, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
@@ -44,8 +59,6 @@ export async function readLogWindow(path, _encoding = 'utf8', openFile = open, a
     let size = Math.min(stat.size, LOG_WINDOW_BYTES + 1);
     let start = stat.size;
     let bytes = Buffer.alloc(0);
-    const prepared = prepareSecrets(secrets);
-    const mask = redactionMarker(secrets);
     let displayStart;
     for (;;) {
       const nextStart = stat.size - size;
@@ -60,21 +73,13 @@ export async function readLogWindow(path, _encoding = 'utf8', openFile = open, a
       if (total !== prefix.length) return ''; // File was truncated during reading.
       bytes = Buffer.concat([prefix, bytes]);
       start = nextStart;
-      // The first byte is context, not log content. A preceding separator proves
-      // the first record is complete; otherwise discard only the partial record.
-      const context = bytes[0];
-      const window = bytes.subarray(1);
-      const atLineStart = context === 10 || (allowCR && context === 13);
-      const lf = window.indexOf(10);
-      const cr = allowCR ? window.indexOf(13) : -1;
-      const newline = lf < 0 ? cr : cr < 0 ? lf : Math.min(lf, cr);
-      if (start === 0 || displayStart !== undefined || atLineStart || newline >= 0) {
+      // If the first byte is a separator, every byte after it belongs to a
+      // complete record. Otherwise skip the first incomplete record.
+      const boundary = start === 0 ? 0 : nextLineStart(bytes, allowCR);
+      if (boundary >= 0 || displayStart !== undefined) {
         const canExpand = start > 0 && size < LOG_WINDOW_MAX_BYTES;
-        const boundary = start === 0 ? 0 : atLineStart
-          ? (context === 13 && window[0] === 10 ? 2 : 1)
-          : newline + (window[newline] === 13 && window[newline + 1] === 10 ? 3 : 2);
         const offset = displayStart === undefined ? boundary : displayStart - start;
-        const preview = previewWindow(bytes, offset, prepared, mask, start > 0, canExpand);
+        const preview = previewWindow(bytes, offset, redaction, start > 0, canExpand);
         if (preview === undefined) {
           // Read more context for a possible crossing match while keeping the
           // same display boundary. If the prefix never fits, mask the suffix.
@@ -91,7 +96,10 @@ export async function readLogWindow(path, _encoding = 'utf8', openFile = open, a
         if (!cleanLogText(bytes.toString('utf8')).trim()) {
           throw new DiagnosticError('日志末尾 1 MiB 读取范围内仅有空白，已停止回溯更早的内容。请查看 CI 运行详情。');
         }
-        if (newline >= 0 || bytes.includes(13)) {
+        if (!allowCR && boundary < 0 && bytes.includes(13)) {
+          throw new DiagnosticError('日志读取达到 1 MiB 上限，未找到可安全展示的完整行。配置值含换行时仅按 LF 划分展示行。');
+        }
+        if (boundary >= 0) {
           throw new DiagnosticError('日志读取达到 1 MiB 上限，未找到可安全展示的完整非空行。请查看 CI 运行详情。');
         }
         throw new DiagnosticError('日志末尾的单行超过读取上限（1 MiB），已安全省略日志。请查看 CI 运行详情。');
@@ -159,6 +167,87 @@ function matchEnds(text, needles, leadingEnd = 0) {
   return ends;
 }
 
+function prepareMatcher(values) {
+  const needles = [...new Set(values.filter(Boolean))];
+  const maxLength = needles.reduce((max, value) => Math.max(max, value.length), 0);
+  let findMany;
+  return {
+    needles,
+    maxLength,
+    match(text, leadingEnd = 0) {
+      // Keep the small-set path cheap, and scan large windows with many
+      // configured values in one pass instead of once per value.
+      if (needles.length <= 32 || text.length < 4096) return matchEnds(text, needles, leadingEnd);
+      findMany ??= createMultiMatcher(needles);
+      return findMany(text, leadingEnd);
+    },
+  };
+}
+
+function createMultiMatcher(needles) {
+  // Trie transitions use UTF-16 code units, as do the output offsets.
+  const capacity = needles.reduce((size, needle) => size + needle.length, 1);
+  const firstChild = new Uint32Array(capacity);
+  const nextSibling = new Uint32Array(capacity);
+  const characters = new Uint16Array(capacity);
+  const failures = new Uint32Array(capacity);
+  const lengths = new Uint32Array(capacity);
+  const transitions = new Map();
+  const key = (state, character) => state * 65536 + character;
+  let states = 1;
+  for (const needle of needles) {
+    let state = 0;
+    for (let i = 0; i < needle.length; i++) {
+      const character = needle.charCodeAt(i);
+      const edge = key(state, character);
+      let child = transitions.get(edge);
+      if (child === undefined) {
+        child = states++;
+        transitions.set(edge, child);
+        characters[child] = character;
+        nextSibling[child] = firstChild[state];
+        firstChild[state] = child;
+      }
+      state = child;
+    }
+    lengths[state] = needle.length;
+  }
+  function advance(state, character) {
+    let child = transitions.get(key(state, character));
+    while (child === undefined && state) {
+      state = failures[state];
+      child = transitions.get(key(state, character));
+    }
+    return child ?? 0;
+  }
+  const queue = new Uint32Array(states);
+  let end = 1;
+  for (let i = 0; i < end; i++) {
+    const state = queue[i];
+    for (let child = firstChild[state]; child; child = nextSibling[child]) {
+      const failure = state ? advance(failures[state], characters[child]) : 0;
+      failures[child] = failure;
+      // At a given end offset any shorter matches are contained in this one.
+      lengths[child] = Math.max(lengths[child], lengths[failure]);
+      queue[end++] = child;
+    }
+  }
+  return (text, leadingEnd) => {
+    let ends = leadingEnd ? new Uint32Array(text.length) : undefined;
+    if (ends) ends[0] = leadingEnd;
+    for (let i = 0, state = 0; i < text.length; i++) {
+      state = advance(state, text.charCodeAt(i));
+      const length = lengths[state];
+      if (length) {
+        ends ??= new Uint32Array(text.length);
+        const start = i + 1 - length;
+        ends[start] = Math.max(ends[start], i + 1);
+      }
+    }
+    return ends;
+  };
+}
+
 function renderMatches(text, ends, mask, from = 0) {
   if (!ends) return text.slice(from);
   const parts = [];
@@ -177,39 +266,40 @@ function renderMatches(text, ends, mask, from = 0) {
   return parts.join('');
 }
 
-function redact(text, secrets) {
-  return renderMatches(text, matchEnds(text, secrets), redactionMarker(secrets));
-}
-
 function normalizeControls(text) {
-  return text.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/g, '')
+  return text.replace(CONTROLS, (character) => '\t\n\r'.includes(character) ? character : '')
     .replace(/\r\n?/g, '\n');
 }
 
+function stripTerminalSequences(text) {
+  // Older Node 24 releases handle some OSC forms (such as window titles)
+  // only partially. Remove complete OSC before using the built-in stripper.
+  return stripVTControlCharacters(text.replace(OSC, ''));
+}
+
 function cleanLogText(text) {
-  return normalizeControls(stripVTControlCharacters(text));
+  return normalizeControls(stripTerminalSequences(text));
 }
 
 function prepareSecrets(secrets) {
-  return secrets.map((secret) => {
-    const literal = stripVTControlCharacters(secret);
-    return { literal, compact: literal.replace(CONTROLS, '') };
-  });
+  const literals = secrets.map(stripTerminalSequences);
+  const compacts = literals.map((literal) => literal.replace(CONTROLS, ''));
+  const literal = prepareMatcher(literals);
+  const compact = compacts.every((value, i) => value === literals[i]) ? literal : prepareMatcher(compacts);
+  return { literal, compact, mask: redactionMarker(secrets) };
 }
 
-function redactLog(text, prepared, mask, from = 0, leadingEnd = 0) {
-  const compact = text.replace(CONTROLS, '');
-  const compactEnds = matchEnds(compact, prepared.map((value) => value.compact), leadingEnd);
-  if (compact === text) return renderMatches(text, compactEnds, mask, from);
+function redactLog(text, redaction, compact = text.replace(CONTROLS, ''), from = 0, leadingEnd = 0) {
+  const compactEnds = redaction.compact.match(compact, leadingEnd);
+  if (compact === text) return renderMatches(text, compactEnds, redaction.mask, from);
 
-  let ends = matchEnds(text, prepared.map((value) => value.literal));
+  let ends = redaction.literal.match(text);
   if (compactEnds) {
     // Map compact matches back to text, then union them with literal matches
     // before writing any placeholder. Preserve separators outside the union.
     const offsets = new Uint32Array(compact.length);
     for (let i = 0, j = 0; i < text.length; i++) {
-      const code = text.charCodeAt(i);
-      if (code > 31 && (code < 127 || code > 159)) offsets[j++] = i;
+      if (!CONTROL_CHAR.test(text[i])) offsets[j++] = i;
     }
     ends ??= new Uint32Array(text.length);
     for (let i = 0; i < compactEnds.length; i++) {
@@ -218,20 +308,21 @@ function redactLog(text, prepared, mask, from = 0, leadingEnd = 0) {
       ends[start] = Math.max(ends[start], offsets[compactEnds[i] - 1] + 1);
     }
   }
-  return normalizeControls(renderMatches(text, ends, mask, from));
+  return normalizeControls(renderMatches(text, ends, redaction.mask, from));
 }
 
-function sanitizeText(text, secrets) {
-  return redactLog(stripVTControlCharacters(text), prepareSecrets(secrets), redactionMarker(secrets));
+function sanitizeText(text, redaction) {
+  return redactLog(stripTerminalSequences(text), redaction);
 }
 
-function longestLeadingSuffix(compact, prepared) {
+function longestLeadingSuffix(compact, { needles, maxLength }) {
   // Only the start of the raw buffer lacks context. Newlines and other
   // controls may occur anywhere within a configured value in the log.
-  if (!compact.length) return 0;
+  if (!compact.length || !maxLength) return 0;
+  compact = compact.slice(0, maxLength);
   const failure = prefixFailure(compact);
   let leadingEnd = 0;
-  for (const { compact: secret } of prepared) {
+  for (const secret of needles) {
     let matched = 0;
     for (let i = 0; i < secret.length; i++) {
       while (matched && (matched === compact.length || secret[i] !== compact[matched])) matched = failure[matched - 1];
@@ -242,18 +333,36 @@ function longestLeadingSuffix(compact, prepared) {
   return leadingEnd;
 }
 
-function previewWindow(bytes, offset, prepared, mask, partial, canExpand) {
+function previewWindow(bytes, offset, redaction, partial, canExpand) {
   const visible = bytes.subarray(offset).toString('utf8');
-  if (!prepared.length) return visible;
+  if (!redaction.literal.needles.length && !redaction.compact.needles.length) return visible;
   // The raw window can start mid-code-point. The display boundary still
   // starts on a complete line, so discard orphaned UTF-8 bytes in context.
   let start = 0;
   while (partial && start < offset && (bytes[start] & 0xc0) === 0x80) start++;
-  const context = stripVTControlCharacters(bytes.subarray(start, offset).toString('utf8'));
-  const text = context + stripVTControlCharacters(visible);
-  const leadingEnd = partial ? longestLeadingSuffix(text.replace(CONTROLS, ''), prepared) : 0;
-  if (canExpand && leadingEnd > context.replace(CONTROLS, '').length) return undefined;
-  return redactLog(text, prepared, mask, context.length, leadingEnd);
+  const fragment = bytes.subarray(start, offset).toString('utf8');
+  const context = stripTerminalSequences(fragment);
+  const text = context + stripTerminalSequences(visible);
+  const compact = text.replace(CONTROLS, '');
+  let leadingEnd = 0;
+  if (partial) {
+    const contextLength = context.replace(CONTROLS, '').length;
+    leadingEnd = longestLeadingSuffix(compact, redaction.compact);
+    // An incomplete CSI or OSC may leave printable bytes at the start of
+    // discarded context. Test the suffix after that fragment as well.
+    const csi = /^(?:\[)?[0-?]*[ -/]*[@-~]/.exec(fragment);
+    const oscEnd = /\u0007|\u001b\\|\u009c/.exec(fragment);
+    for (const end of [csi?.[0].length, oscEnd && oscEnd.index + oscEnd[0].length]) {
+      if (!end) continue;
+      const rest = stripTerminalSequences(fragment.slice(end)).replace(CONTROLS, '');
+      if (rest.length >= contextLength || !compact.startsWith(rest, contextLength - rest.length)) continue;
+      const removed = contextLength - rest.length;
+      const suffix = longestLeadingSuffix(compact.slice(removed), redaction.compact);
+      if (suffix > rest.length) leadingEnd = Math.max(leadingEnd, removed + suffix);
+    }
+    if (canExpand && leadingEnd > contextLength) return undefined;
+  }
+  return redactLog(text, redaction, compact, context.length, leadingEnd);
 }
 
 // Metadata can contain user-controlled branch names. Keep it literal in Markdown.
@@ -263,17 +372,19 @@ function markdownText(value) {
     .replace(/[\\`*_\[\]()~]/g, '\\$&').replace(/[\r\n]/g, ' ');
 }
 
-export async function logTail(path, secrets, read = readLogWindow) {
-  if (!path) return sanitizeText(FALLBACK_REASON, secrets);
+export function logTail(path, secrets, read) {
+  return previewLogTail(path, secrets, prepareSecrets(secrets), read);
+}
+
+async function previewLogTail(path, secrets, redaction, read) {
+  if (!path) return sanitizeText(FALLBACK_REASON, redaction);
   try {
     // Redact before truncating so a secret straddling the cutoff cannot leak.
     // Literal CR and multiline secrets require LF display boundaries.
-    const raw = read === readLogWindow
-      ? await readLogWindow(path, 'utf8', open, !secrets.some((value) => /[\r\n]/.test(value)), secrets)
-      : await read(path, 'utf8');
-    const log = read === readLogWindow
-      ? (secrets.length ? raw : cleanLogText(raw))
-      : sanitizeText(raw, secrets);
+    const allowCR = !secrets.some((value) => /[\r\n]/.test(value));
+    const log = read
+      ? sanitizeText(await read(path, 'utf8', open, allowCR, secrets), redaction)
+      : cleanLogText(await readWindow(path, open, allowCR, redaction));
     let tail = log.trim().split(/\r?\n/).slice(-25).join('\n');
     if (tail.length > 2800) {
       const start = tail.length - 2800;
@@ -284,23 +395,22 @@ export async function logTail(path, secrets, read = readLogWindow) {
       const first = tail.charCodeAt(0);
       if (first >= 0xdc00 && first <= 0xdfff) tail = tail.slice(1);
     }
-    return tail || sanitizeText(FALLBACK_REASON, secrets);
+    return tail || sanitizeText(FALLBACK_REASON, redaction);
   } catch (error) {
-    return sanitizeText(error instanceof DiagnosticError ? error.message : FALLBACK_REASON, secrets);
+    return sanitizeText(error instanceof DiagnosticError ? error.message : FALLBACK_REASON, redaction);
   }
 }
 
 export function buildNotification(env, checkStep, reason, secrets = []) {
-  return notificationCard(env, checkStep, sanitizeText(reason, secrets), secrets);
+  const redaction = prepareSecrets(secrets);
+  return notificationCard(env, checkStep, sanitizeText(reason, redaction), redaction);
 }
 
-function notificationCard(env, checkStep, reason, secrets) {
-  const prepared = prepareSecrets(secrets);
-  const mask = redactionMarker(secrets);
-  const clean = (text) => redactLog(stripVTControlCharacters(text), prepared, mask);
+function notificationCard(env, checkStep, reason, redaction) {
+  const clean = (text) => sanitizeText(text, redaction);
   const ticks = (reason.match(/`+/g) ?? []).reduce((max, run) => Math.max(max, run.length), 0);
   const fence = '`'.repeat(Math.max(3, ticks + 1));
-  const runUrl = redact(`${env.GITHUB_SERVER_URL || 'https://github.com'}/${env.GITHUB_REPOSITORY}/actions/runs/${env.GITHUB_RUN_ID}`, secrets);
+  const runUrl = `${env.GITHUB_SERVER_URL || 'https://github.com'}/${env.GITHUB_REPOSITORY}/actions/runs/${env.GITHUB_RUN_ID}`;
   const details = [
     ['仓库', env.GITHUB_REPOSITORY],
     ['工作流', env.GITHUB_WORKFLOW],
@@ -311,38 +421,49 @@ function notificationCard(env, checkStep, reason, secrets) {
     ['提交', env.GITHUB_SHA?.slice(0, 12)],
     ['触发者', env.GITHUB_ACTOR],
     ['运行次数', env.GITHUB_RUN_ATTEMPT || '1'],
-  ].map(([label, value]) => `**${clean(label)}：** ${markdownText(clean(String(value || '未知')))}`).join('\n');
+  ].map(([label, value]) => {
+    const escaped = markdownText(clean(String(value || '未知')));
+    // Mask the whole field if escaping recreates a configured value. A
+    // partial replacement here could leave an unterminated Markdown escape.
+    const content = clean(escaped) === escaped ? escaped : redaction.mask;
+    return `**${clean(label)}：** ${content}`;
+  }).join('\n');
+  const elements = [
+    { tag: 'markdown', content: details },
+    { tag: 'markdown', content: `**${clean('失败原因（日志末尾）')}**\n\n${fence}\n${reason}\n${fence}` },
+  ];
+  if (clean(runUrl) === runUrl) {
+    elements.push({
+      tag: 'button',
+      text: { tag: 'plain_text', content: clean('查看 CI 运行') },
+      type: 'danger',
+      behaviors: [{ type: 'open_url', default_url: runUrl }],
+    });
+  }
 
   return {
     schema: '2.0',
     header: { title: { tag: 'plain_text', content: clean('CI 检查失败') }, template: 'red' },
     body: {
       direction: 'vertical',
-      elements: [
-        { tag: 'markdown', content: details },
-        { tag: 'markdown', content: `**${clean('失败原因（日志末尾）')}**\n\n${fence}\n${reason}\n${fence}` },
-        {
-          tag: 'button',
-          text: { tag: 'plain_text', content: clean('查看 CI 运行') },
-          type: 'danger',
-          behaviors: [{ type: 'open_url', default_url: runUrl }],
-        },
-      ],
+      elements,
     },
   };
 }
 
-export async function run({ env = process.env, post = fetch, read = readLogWindow, readEnv = readEnvFile, log = console.log } = {}) {
+export async function run({ env = process.env, post = fetch, read, readEnv = readEnvFile, log = console.log } = {}) {
   const input = (name) => {
     const key = 'INPUT_' + name.toUpperCase();
-    return env[key.replaceAll('-', '_')] ?? env[key] ?? '';
+    return env[key] ?? env[key.replaceAll('-', '_')] ?? '';
   };
   const webhook = input('webhook').trim();
   const redactValues = input('redact-values');
   let secrets = secretValues(webhook, redactValues);
+  let redaction;
+  const getRedaction = () => redaction ??= prepareSecrets(secrets);
   const maskValues = secrets.filter((value) => value.trim().length >= 4);
   for (const value of maskValues) log(`::add-mask::${commandData(value)}`);
-  const warning = (message) => log(`::warning::${commandData(redact(message, secrets))}`);
+  const warning = (message) => log(`::warning::${commandData(sanitizeText(message, getRedaction()))}`);
 
   if (!webhook) {
     log('未配置 FEISHU_CI_FAILURE_WEBHOOK，跳过飞书通知。');
@@ -402,8 +523,11 @@ export async function run({ env = process.env, post = fetch, read = readLogWindo
     }
     const logFile = input('log-file').trim();
     const logPath = logFile ? resolve(env.GITHUB_WORKSPACE || process.cwd(), logFile) : '';
-    const reason = configWarning ? sanitizeText(FALLBACK_REASON, secrets) : await logTail(logPath, secrets, read);
-    const card = notificationCard(env, checkStep, reason, secrets);
+    const prepared = getRedaction();
+    const reason = configWarning
+      ? sanitizeText(FALLBACK_REASON, prepared)
+      : await previewLogTail(logPath, secrets, prepared, read);
+    const card = notificationCard(env, checkStep, reason, prepared);
     // Redact metadata too. Never print the payload or a raw network/API error.
     const body = JSON.stringify({ msg_type: 'interactive', card });
     let response;
@@ -418,7 +542,10 @@ export async function run({ env = process.env, post = fetch, read = readLogWindo
     } catch {
       throw new DiagnosticError('飞书请求失败：网络异常、请求超时或被拒绝的重定向。');
     }
-    if (!response.ok) throw new DiagnosticError(`飞书请求失败：HTTP ${response.status}。`);
+    if (!response.ok) {
+      await response.body?.cancel().catch(() => {});
+      throw new DiagnosticError(`飞书请求失败：HTTP ${response.status}。`);
+    }
     let result;
     try { result = await response.json(); } catch { throw new DiagnosticError('飞书返回了无效的 JSON 响应。'); }
     if (result?.code !== 0) throw new DiagnosticError('飞书拒绝消息，请检查机器人 webhook 及安全设置。');

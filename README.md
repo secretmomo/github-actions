@@ -24,7 +24,7 @@ pnpm check
 
 新 Action 放在 `actions/<name>/`，目录下包含 `action.yml`、README 和私有 `package.json`。在子包中定义 `test` 和 `check` 脚本，统一版本由根清单维护。新增或修改 workspace 依赖后运行 `pnpm install --no-frozen-lockfile --ignore-scripts`，同时提交更新后的 `pnpm-lock.yaml`。
 
-需要执行 Node.js 的 Composite Action 使用自身发布快照内的 `.node-version`。调用方可以直接引用 Action。
+飞书通知 Action 使用 GitHub Actions Runner 自带的 Node.js 24。仓库的 `.node-version` 用于开发和发布检查。
 
 ## 自动发布
 
@@ -39,4 +39,4 @@ pnpm change status
 
 Ubuntu 和 macOS 验证同一份待发布内容。全部通过后，工作流用仓库自带的 `GITHUB_TOKEN` 原子推送版本提交、附注标签 `vX.Y.Z` 和浮动标签 `vX`。仓库规则需要允许该工作流写入 `main` 和对应标签。发布过程中如果 `main` 前进，下轮会从最新提交重新计算。可在 Actions 中对 `main` 手动运行 **CI and release**，或重跑失败的 job。
 
-仓库自己的 CI 失败通知可通过 Actions Secret `FEISHU_CI_FAILURE_WEBHOOK` 启用。
+仓库自己的 CI 失败通知可通过 Actions Secret `FEISHU_CI_FAILURE_WEBHOOK` 启用。此工作流在 `main` 的推送和手动运行中报告发布准备、检查或检查接线失败。发布准备失败时仍检查本次触发的提交。

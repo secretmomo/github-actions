@@ -29,33 +29,6 @@ inputs:
 outputs:
   status:
     description: Notification result (sent, skipped, or warning).
-    value: ${{ steps.notify.outputs.status || steps.webhook.outputs.status }}
 runs:
-  using: composite
-  steps:
-    - id: webhook
-      shell: bash
-      env:
-        INPUT_WEBHOOK: ${{ inputs.webhook }}
-      run: |
-        if [[ $INPUT_WEBHOOK != *[![:space:]]* ]]; then
-          printf '%s\n' '未配置 FEISHU_CI_FAILURE_WEBHOOK，跳过飞书通知。'
-          printf '%s\n' 'status=skipped' >> "$GITHUB_OUTPUT"
-        fi
-    - uses: actions/setup-node@v7
-      if: steps.webhook.outputs.status != 'skipped'
-      with:
-        node-version-file: ${{ github.action_path }}/../../.node-version
-        package-manager-cache: false
-    - id: notify
-      if: steps.webhook.outputs.status != 'skipped'
-      shell: bash
-      env:
-        INPUT_WEBHOOK: ${{ inputs.webhook }}
-        INPUT_OUTCOME: ${{ inputs.outcome }}
-        INPUT_STEPS: ${{ inputs.steps }}
-        INPUT_CHECK_STEP: ${{ inputs.check-step }}
-        INPUT_LOG_FILE: ${{ inputs.log-file }}
-        INPUT_REDACT_VALUES: ${{ inputs.redact-values }}
-        INPUT_REDACT_ENV_FILE: ${{ inputs.redact-env-file }}
-      run: node "$GITHUB_ACTION_PATH/src/index.mjs"
+  using: node24
+  main: src/index.mjs
